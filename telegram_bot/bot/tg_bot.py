@@ -150,13 +150,20 @@ def start_prayer_scheduler(bot: Bot, user_id: int):
 async def send_reaction(bot: Bot, chat_id: int, type: str, caption: str = None, reply_markup=None):
     """Send a reaction for `type` ('judging' / 'yes' / 'no').
 
+    Returns (primary_message, sticker_message_id):
+      - primary_message is the message callers should track for buttons /
+        auto-timeout (same as before this returned a single message).
+      - sticker_message_id is the id of the separate sticker message when
+        one was sent alongside a caption, so the caller can delete *both*
+        messages later instead of leaving the sticker behind. It's None
+        when there's nothing extra to clean up (no caption was given, or
+        we fell back to the old GIF behavior).
+
     Telegram stickers can't carry a caption, so when there's caption text
     to show (the prayer-reminder messages), the sticker goes out first for
     the visual punch, then a separate text message carries the caption and
-    any reply keyboard — that second message is the one returned, since
-    its message_id is what callers track (buttons, auto-timeout). When
-    there's no caption (the yes/no reactions), the sticker message itself
-    is returned so it can still be auto-deleted later.
+    any reply keyboard. When there's no caption (the yes/no reactions),
+    the sticker message itself is the primary message.
 
     Falls back to the old GIF (send_animation) for any `type` that hasn't
     been migrated to a sticker yet via scripts/gifs_to_stickers.py.
@@ -166,19 +173,21 @@ async def send_reaction(bot: Bot, chat_id: int, type: str, caption: str = None, 
     if sticker_id:
         sticker_message = await bot.send_sticker(chat_id=chat_id, sticker=sticker_id)
         if caption is None:
-            return sticker_message
-        return await bot.send_message(
+            return sticker_message, None
+        text_message = await bot.send_message(
             chat_id=chat_id,
             text=caption,
             reply_markup=reply_markup,
         )
+        return text_message, sticker_message.message_id
 
-    return await bot.send_animation(
+    message = await bot.send_animation(
         chat_id=chat_id,
         animation=get_gif(type=type),
         caption=caption,
         reply_markup=reply_markup,
     )
+    return message, None
 
 
 # ======================
@@ -203,20 +212,32 @@ async def auto_mark_qaza_and_delete(bot: Bot, user_id: int, prayer_name: str, me
     # Check if this specific reminder is still pending (not answered, not
     # overwritten by a different prayer's reminder)
     user_pending = last_warned_prayer.get(user_id, {})
+    sticker_message_id = None
     if message_id in user_pending:
         # User didn't respond, mark as qaza
         add_qaza(prayer_name, user_id, reason="Unknown")
-        
+
+        # Grab the warning sticker's message_id (if any) before we drop
+        # the tracking entry, so we can delete it below too.
+        sticker_message_id = user_pending[message_id].get('sticker_message_id')
+
         # Clean up tracking for just this reminder
         del user_pending[message_id]
         if not user_pending:
             last_warned_prayer.pop(user_id, None)
-    
+
     # Delete the message regardless
     try:
         await bot.delete_message(chat_id=user_id, message_id=message_id)
     except Exception as e:
         logging.error(f"Failed to delete message {message_id}: {e}")
+
+    # ...and the warning sticker that went with it, if there was one.
+    if sticker_message_id:
+        try:
+            await bot.delete_message(chat_id=user_id, message_id=sticker_message_id)
+        except Exception as e:
+            logging.error(f"Failed to delete warning sticker {sticker_message_id}: {e}")
              
 # ======================
 # PRE-PRAYER REMINDER (10 MIN)
@@ -264,16 +285,20 @@ async def pre_prayer_scheduler(bot: Bot, user_id: int):
                     if key not in sent_pre:
                         # Send the reminder
                         user_lang = get_user_language(user_id)
-                        sent_message = await send_reaction(
+                        sent_message, sticker_message_id = await send_reaction(
                             bot, user_id, 'judging',
                             caption=t(user_lang, 'prayer_will_be_missed_10min', prayer=prayer_name(user_lang, target_prayer)),
                             reply_markup=prayed_keyboard
                         )
                         sent_pre[key] = True
-                        
+
                         # Fixed: Store both prayer name and message_id to track which prayer this reminder is for
+                        # (sticker_message_id is the separate sticker bubble, if any, that needs
+                        # cleaning up alongside this text message — see handle_prayed_yes/no and
+                        # auto_mark_qaza_and_delete)
                         last_warned_prayer.setdefault(user_id, {})[sent_message.message_id] = {
-                            'prayer': target_prayer
+                            'prayer': target_prayer,
+                            'sticker_message_id': sticker_message_id,
                         }
                         
                         # Auto-timeout after 2 hours (7200 seconds)
@@ -291,15 +316,16 @@ async def pre_prayer_scheduler(bot: Bot, user_id: int):
                 if isha_key not in sent_pre:
                     # Send Isha reminder at 22:00
                     isha_lang = get_user_language(user_id)
-                    sent_message = await send_reaction(
+                    sent_message, sticker_message_id = await send_reaction(
                         bot, user_id, 'judging',
                         caption=t(isha_lang, 'isha_will_be_missed'),
                         reply_markup=prayed_keyboard
                     )
                     sent_pre[isha_key] = True
-                    
+
                     last_warned_prayer.setdefault(user_id, {})[sent_message.message_id] = {
-                        'prayer': 'isha'
+                        'prayer': 'isha',
+                        'sticker_message_id': sticker_message_id,
                     }
                     
                     # Auto-timeout after 2 hours (7200 seconds)
@@ -570,20 +596,30 @@ async def handle_prayed_yes(query: CallbackQuery):
     
     if prayer_name != "unknown":
         add_prayer(prayer_name, user_id)
-    
+
     # Clean up just this reminder, leave any other pending ones untouched
     if user_id in last_warned_prayer:
         last_warned_prayer[user_id].pop(message_id, None)
         if not last_warned_prayer[user_id]:
             del last_warned_prayer[user_id]
-    
+
     # DELETE THE ORIGINAL WARNING MESSAGE IMMEDIATELY
     try:
         await query.message.delete()
     except Exception as e:
         logging.error(f"Failed to delete warning message: {e}")
-    
-    sent_message = await send_reaction(query.bot, user_id, 'yes')
+
+    # The warning sticker (sent separately from the text/buttons, since
+    # stickers can't carry a caption) needs cleaning up too, or it's left
+    # behind in the chat.
+    sticker_message_id = prayer_data.get('sticker_message_id') if prayer_data else None
+    if sticker_message_id:
+        try:
+            await query.bot.delete_message(chat_id=user_id, message_id=sticker_message_id)
+        except Exception as e:
+            logging.error(f"Failed to delete warning sticker {sticker_message_id}: {e}")
+
+    sent_message, _ = await send_reaction(query.bot, user_id, 'yes')
     await query.answer() 
     
     asyncio.create_task(
@@ -613,8 +649,18 @@ async def handle_prayed_no(query: CallbackQuery):
         await query.message.delete()
     except Exception as e:
         logging.error(f"Failed to delete warning message: {e}")
-    
-    sent_message = await send_reaction(query.bot, user_id, 'no')
+
+    # The warning sticker (sent separately from the text/buttons, since
+    # stickers can't carry a caption) needs cleaning up too, or it's left
+    # behind in the chat.
+    sticker_message_id = prayer_data.get('sticker_message_id') if prayer_data else None
+    if sticker_message_id:
+        try:
+            await query.bot.delete_message(chat_id=user_id, message_id=sticker_message_id)
+        except Exception as e:
+            logging.error(f"Failed to delete warning sticker {sticker_message_id}: {e}")
+
+    sent_message, _ = await send_reaction(query.bot, user_id, 'no')
     await query.answer()
     
     asyncio.create_task(
