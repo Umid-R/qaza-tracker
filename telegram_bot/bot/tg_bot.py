@@ -29,7 +29,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from bot.prayer_times import get_by_cor, get_cor_city
-from bot.database.qaza_stats import get_prayer_times, get_all_users, get_prayer_message, get_gif
+from bot.database.qaza_stats import get_prayer_times, get_all_users, get_prayer_message, get_gif, get_sticker
 from bot.database.database import (
     insert_user,
     update_user,
@@ -145,6 +145,43 @@ def start_prayer_scheduler(bot: Bot, user_id: int):
 
 
 # ======================
+# SEND A REACTION (STICKER IF CONVERTED, GIF OTHERWISE)
+# ======================
+async def send_reaction(bot: Bot, chat_id: int, type: str, caption: str = None, reply_markup=None):
+    """Send a reaction for `type` ('judging' / 'yes' / 'no').
+
+    Telegram stickers can't carry a caption, so when there's caption text
+    to show (the prayer-reminder messages), the sticker goes out first for
+    the visual punch, then a separate text message carries the caption and
+    any reply keyboard — that second message is the one returned, since
+    its message_id is what callers track (buttons, auto-timeout). When
+    there's no caption (the yes/no reactions), the sticker message itself
+    is returned so it can still be auto-deleted later.
+
+    Falls back to the old GIF (send_animation) for any `type` that hasn't
+    been migrated to a sticker yet via scripts/gifs_to_stickers.py.
+    """
+    sticker_id = get_sticker(type)
+
+    if sticker_id:
+        sticker_message = await bot.send_sticker(chat_id=chat_id, sticker=sticker_id)
+        if caption is None:
+            return sticker_message
+        return await bot.send_message(
+            chat_id=chat_id,
+            text=caption,
+            reply_markup=reply_markup,
+        )
+
+    return await bot.send_animation(
+        chat_id=chat_id,
+        animation=get_gif(type=type),
+        caption=caption,
+        reply_markup=reply_markup,
+    )
+
+
+# ======================
 # MESSAGE DELETER
 # ======================
 async def delete_message_after(bot: Bot, chat_id: int, message_id: int, seconds: int):
@@ -227,9 +264,8 @@ async def pre_prayer_scheduler(bot: Bot, user_id: int):
                     if key not in sent_pre:
                         # Send the reminder
                         user_lang = get_user_language(user_id)
-                        sent_message = await bot.send_animation(
-                            chat_id=user_id,
-                            animation=get_gif(type='judging'),
+                        sent_message = await send_reaction(
+                            bot, user_id, 'judging',
                             caption=t(user_lang, 'prayer_will_be_missed_10min', prayer=prayer_name(user_lang, target_prayer)),
                             reply_markup=prayed_keyboard
                         )
@@ -255,9 +291,8 @@ async def pre_prayer_scheduler(bot: Bot, user_id: int):
                 if isha_key not in sent_pre:
                     # Send Isha reminder at 22:00
                     isha_lang = get_user_language(user_id)
-                    sent_message = await bot.send_animation(
-                        chat_id=user_id,
-                        animation=get_gif(type='judging'),
+                    sent_message = await send_reaction(
+                        bot, user_id, 'judging',
                         caption=t(isha_lang, 'isha_will_be_missed'),
                         reply_markup=prayed_keyboard
                     )
@@ -548,10 +583,7 @@ async def handle_prayed_yes(query: CallbackQuery):
     except Exception as e:
         logging.error(f"Failed to delete warning message: {e}")
     
-    sent_message = await query.bot.send_animation(
-        chat_id=user_id,       
-        animation=get_gif(type='yes')       
-    )
+    sent_message = await send_reaction(query.bot, user_id, 'yes')
     await query.answer() 
     
     asyncio.create_task(
@@ -582,10 +614,7 @@ async def handle_prayed_no(query: CallbackQuery):
     except Exception as e:
         logging.error(f"Failed to delete warning message: {e}")
     
-    sent_message = await query.bot.send_animation(
-        chat_id=user_id,
-        animation=get_gif(type='no')
-    )
+    sent_message = await send_reaction(query.bot, user_id, 'no')
     await query.answer()
     
     asyncio.create_task(

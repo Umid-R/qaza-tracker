@@ -260,9 +260,31 @@ def get_gif(type):
         .eq("type", type)
         .execute()
     )
-    
+
     return random.choice(res.data)['url']
-    
+
+
+def get_sticker(type):
+    """Returns a random Telegram sticker file_id for this reaction type.
+
+    Falls back to None if a row has no sticker_file_id yet (e.g. the
+    one-time scripts/gifs_to_stickers.py migration hasn't been run for
+    it), so callers can fall back to the old GIF behavior.
+    """
+    res = (
+        Client
+        .table("gifs")
+        .select("sticker_file_id")
+        .eq("type", type)
+        .not_.is_("sticker_file_id", "null")
+        .execute()
+    )
+
+    if not res.data:
+        return None
+
+    return random.choice(res.data)['sticker_file_id']
+
 
 
 def get_monthly_data(user_id: int, year: int, month: int):
