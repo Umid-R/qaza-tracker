@@ -252,6 +252,37 @@ def get_prayer_times(user_id : int):
 
 
 
+def try_mark_prayer_notified(user_id: int, prayer: str, notif_date: date) -> bool:
+    """Atomically claim 'send this prayer's time-for-prayer notification for
+    this date'. Returns True only for whichever caller gets there first.
+
+    This exists because the in-memory sent_today dict in tg_bot.py only
+    lives as long as one process does — if Railway restarts the bot mid-day
+    (deploy, crash, whatever), the new process's dict starts empty and has
+    no memory that today's notification already went out, so it sends a
+    duplicate. A unique constraint on (user_id, prayer, notif_date) in the
+    prayer_notifications table makes the "has this already been sent"
+    check safe across restarts and even across two processes briefly
+    overlapping during a deploy, since only one insert can ever succeed.
+    """
+    try:
+        Client.table("prayer_notifications").insert({
+            "user_id": user_id,
+            "prayer": prayer,
+            "notif_date": notif_date.isoformat(),
+        }).execute()
+        return True
+    except Exception as e:
+        # A unique-violation here just means someone else (this same
+        # process a moment ago, or another process entirely) already
+        # claimed it today — that's the expected, not-actually-an-error
+        # case, so don't log it as a failure.
+        if "duplicate key" in str(e).lower() or "23505" in str(e):
+            return False
+        logging.error(f"try_mark_prayer_notified error for user {user_id}, prayer {prayer}: {e}")
+        return False
+
+
 def get_gif(type):
     res = (
         Client

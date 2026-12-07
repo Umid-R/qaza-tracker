@@ -29,7 +29,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from bot.prayer_times import get_by_cor, get_cor_city
-from bot.database.qaza_stats import get_prayer_times, get_all_users, get_prayer_message, get_gif, get_sticker
+from bot.database.qaza_stats import get_prayer_times, get_all_users, get_prayer_message, get_gif, get_sticker, try_mark_prayer_notified
 from bot.database.database import (
     insert_user,
     update_user,
@@ -108,7 +108,17 @@ async def prayer_scheduler(bot: Bot, user_id: int):
                 if now == time_str:
                     if sent_today[user_id].get(prayer) == today:
                         continue
-                    
+
+                    # Atomic cross-process/cross-restart claim: only the
+                    # first caller to insert this (user, prayer, date) row
+                    # gets True. This is what actually prevents duplicates
+                    # if the bot restarts mid-day (the in-memory check above
+                    # only protects against this same process looping
+                    # again, not a fresh process after a redeploy).
+                    if not try_mark_prayer_notified(user_id, prayer, today):
+                        sent_today[user_id][prayer] = today
+                        continue
+
                     # DELETE PREVIOUS PRAYER NOTIFICATION
                     if user_id in last_prayer_notification:
                         try:
