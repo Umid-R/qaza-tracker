@@ -293,6 +293,18 @@ async def pre_prayer_scheduler(bot: Bot, user_id: int):
 
                 if reminder_dt <= now < reminder_dt + timedelta(minutes=1):
                     if key not in sent_pre:
+                        # Same restart-safety problem as the exact-time
+                        # notification: sent_pre only lives in this
+                        # process's memory, so a restart mid-window would
+                        # otherwise send a duplicate warning. Claim it in
+                        # the DB first; only the first process to succeed
+                        # actually sends. Keyed with "_pre" so it doesn't
+                        # collide with the exact-time notification's own
+                        # claim for the same prayer/date.
+                        if not try_mark_prayer_notified(user_id, f"{target_prayer}_pre", reminder_dt.date()):
+                            sent_pre[key] = True
+                            continue
+
                         # Send the reminder
                         user_lang = get_user_language(user_id)
                         sent_message, sticker_message_id = await send_reaction(
@@ -324,24 +336,28 @@ async def pre_prayer_scheduler(bot: Bot, user_id: int):
 
             if isha_reminder_time <= now < isha_reminder_time + timedelta(minutes=1):
                 if isha_key not in sent_pre:
-                    # Send Isha reminder at 22:00
-                    isha_lang = get_user_language(user_id)
-                    sent_message, sticker_message_id = await send_reaction(
-                        bot, user_id, 'judging',
-                        caption=t(isha_lang, 'isha_will_be_missed'),
-                        reply_markup=prayed_keyboard
-                    )
-                    sent_pre[isha_key] = True
+                    if try_mark_prayer_notified(user_id, "isha_pre", isha_reminder_time.date()):
+                        # Send Isha reminder at 22:00
+                        isha_lang = get_user_language(user_id)
+                        sent_message, sticker_message_id = await send_reaction(
+                            bot, user_id, 'judging',
+                            caption=t(isha_lang, 'isha_will_be_missed'),
+                            reply_markup=prayed_keyboard
+                        )
+                        sent_pre[isha_key] = True
 
-                    last_warned_prayer.setdefault(user_id, {})[sent_message.message_id] = {
-                        'prayer': 'isha',
-                        'sticker_message_id': sticker_message_id,
-                    }
-                    
-                    # Auto-timeout after 2 hours (7200 seconds)
-                    asyncio.create_task(
-                        auto_mark_qaza_and_delete(bot, user_id, 'isha', sent_message.message_id, 7200)
-                    )
+                        last_warned_prayer.setdefault(user_id, {})[sent_message.message_id] = {
+                            'prayer': 'isha',
+                            'sticker_message_id': sticker_message_id,
+                        }
+
+                        # Auto-timeout after 2 hours (7200 seconds)
+                        asyncio.create_task(
+                            auto_mark_qaza_and_delete(bot, user_id, 'isha', sent_message.message_id, 7200)
+                        )
+                    else:
+                        # Another process already claimed this one.
+                        sent_pre[isha_key] = True
 
             # Fixed: Clean up old dates from sent_pre to prevent memory leak
             today = now.date()
