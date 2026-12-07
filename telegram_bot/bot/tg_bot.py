@@ -79,14 +79,30 @@ last_prayer_notification = {}  #Track last prayer time notification message
 # ======================
 # INLINE BUTTONS (10-MIN WARNING)
 # ======================
-prayed_keyboard = InlineKeyboardMarkup(
-    inline_keyboard=[
-        [
-            InlineKeyboardButton(text="✅", callback_data="prayed_yes"),
-            InlineKeyboardButton(text="❌", callback_data="prayed_no"),
-        ]
-    ]
-)
+def make_prayed_keyboard(prayer: str):
+    """Returns a function(sticker_message_id) -> keyboard.
+
+    The prayer name and the warning sticker's message id are baked into the
+    buttons' callback_data, so the answer handlers don't depend on in-memory
+    state. That state is lost on every restart/redeploy (and isn't shared if
+    a second process ever runs), which previously left the sticker behind
+    and sent stray extra reaction stickers.
+    """
+    def factory(sticker_message_id):
+        sid = sticker_message_id or 0
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="✅", callback_data=f"py:{prayer}:{sid}"),
+                    InlineKeyboardButton(text="❌", callback_data=f"pn:{prayer}:{sid}"),
+                ]
+            ]
+        )
+    return factory
+
+# (user_id, message_id) of reminders already answered, so a double-tap or a
+# duplicate delivery can't send a second reaction sticker.
+handled_reminders = set()
 
 # ======================
 # PRAYER SCHEDULER
@@ -187,7 +203,7 @@ async def send_reaction(bot: Bot, chat_id: int, type: str, caption: str = None, 
         text_message = await bot.send_message(
             chat_id=chat_id,
             text=caption,
-            reply_markup=reply_markup,
+            reply_markup=reply_markup(sticker_message.message_id) if callable(reply_markup) else reply_markup,
         )
         return text_message, sticker_message.message_id
 
@@ -195,7 +211,7 @@ async def send_reaction(bot: Bot, chat_id: int, type: str, caption: str = None, 
         chat_id=chat_id,
         animation=get_gif(type=type),
         caption=caption,
-        reply_markup=reply_markup,
+        reply_markup=reply_markup(None) if callable(reply_markup) else reply_markup,
     )
     return message, None
 
@@ -310,7 +326,7 @@ async def pre_prayer_scheduler(bot: Bot, user_id: int):
                         sent_message, sticker_message_id = await send_reaction(
                             bot, user_id, 'judging',
                             caption=t(user_lang, 'prayer_will_be_missed_10min', prayer=prayer_name(user_lang, target_prayer)),
-                            reply_markup=prayed_keyboard
+                            reply_markup=make_prayed_keyboard(target_prayer)
                         )
                         sent_pre[key] = True
 
@@ -342,7 +358,7 @@ async def pre_prayer_scheduler(bot: Bot, user_id: int):
                         sent_message, sticker_message_id = await send_reaction(
                             bot, user_id, 'judging',
                             caption=t(isha_lang, 'isha_will_be_missed'),
-                            reply_markup=prayed_keyboard
+                            reply_markup=make_prayed_keyboard('isha')
                         )
                         sent_pre[isha_key] = True
 
@@ -611,87 +627,85 @@ async def handle_text(message: Message, state: FSMContext):
 # CALLBACK HANDLERS
 # ======================
 
-@dp.callback_query(F.data == "prayed_yes")
-async def handle_prayed_yes(query: CallbackQuery):
+async def process_prayed_answer(query: CallbackQuery, prayed: bool, prayer: str = None, sticker_message_id: int = None):
     user_id = query.from_user.id
     message_id = query.message.message_id
-    
-    # Look up which prayer this specific message was warning about
-    prayer_data = last_warned_prayer.get(user_id, {}).get(message_id)
-    prayer_name = prayer_data.get('prayer', 'unknown') if prayer_data else 'unknown'
-    
-    if prayer_name != "unknown":
-        add_prayer(prayer_name, user_id)
 
-    # Clean up just this reminder, leave any other pending ones untouched
-    if user_id in last_warned_prayer:
-        last_warned_prayer[user_id].pop(message_id, None)
-        if not last_warned_prayer[user_id]:
-            del last_warned_prayer[user_id]
+    # Already answered (double tap / duplicate delivery): do nothing more.
+    key = (user_id, message_id)
+    if key in handled_reminders:
+        await query.answer()
+        return
+    handled_reminders.add(key)
 
-    # DELETE THE ORIGINAL WARNING MESSAGE IMMEDIATELY
-    try:
-        await query.message.delete()
-    except Exception as e:
-        logging.error(f"Failed to delete warning message: {e}")
-
-    # The warning sticker (sent separately from the text/buttons, since
-    # stickers can't carry a caption) needs cleaning up too, or it's left
-    # behind in the chat.
-    sticker_message_id = prayer_data.get('sticker_message_id') if prayer_data else None
-    if sticker_message_id:
-        try:
-            await query.bot.delete_message(chat_id=user_id, message_id=sticker_message_id)
-        except Exception as e:
-            logging.error(f"Failed to delete warning sticker {sticker_message_id}: {e}")
-
-    sent_message, _ = await send_reaction(query.bot, user_id, 'yes')
-    await query.answer() 
-    
-    asyncio.create_task(
-        delete_message_after(query.bot, user_id, sent_message.message_id, 10)
-    )           
-
-@dp.callback_query(F.data == "prayed_no")
-async def handle_prayed_no(query: CallbackQuery):
-    user_id = query.from_user.id
-    message_id = query.message.message_id
-    
-    # Look up which prayer this specific message was warning about
-    prayer_data = last_warned_prayer.get(user_id, {}).get(message_id)
-    prayer_name = prayer_data.get('prayer', 'unknown') if prayer_data else 'unknown'
-    
-    if prayer_name != "unknown":
-        add_qaza(prayer_name, user_id)
-    
-    # Clean up just this reminder, leave any other pending ones untouched
-    if user_id in last_warned_prayer:
-        last_warned_prayer[user_id].pop(message_id, None)
-        if not last_warned_prayer[user_id]:
-            del last_warned_prayer[user_id]
-    
-    # DELETE THE ORIGINAL WARNING MESSAGE IMMEDIATELY
-    try:
-        await query.message.delete()
-    except Exception as e:
-        logging.error(f"Failed to delete warning message: {e}")
-
-    # The warning sticker (sent separately from the text/buttons, since
-    # stickers can't carry a caption) needs cleaning up too, or it's left
-    # behind in the chat.
-    sticker_message_id = prayer_data.get('sticker_message_id') if prayer_data else None
-    if sticker_message_id:
-        try:
-            await query.bot.delete_message(chat_id=user_id, message_id=sticker_message_id)
-        except Exception as e:
-            logging.error(f"Failed to delete warning sticker {sticker_message_id}: {e}")
-
-    sent_message, _ = await send_reaction(query.bot, user_id, 'no')
+    # Stop the loading spinner right away
     await query.answer()
-    
+
+    # Legacy buttons (sent before this change) carry no data: fall back to memory
+    tracked = last_warned_prayer.get(user_id, {}).get(message_id)
+    if not prayer and tracked:
+        prayer = tracked.get('prayer')
+    if not sticker_message_id and tracked:
+        sticker_message_id = tracked.get('sticker_message_id')
+
+    if prayer and prayer != "unknown":
+        if prayed:
+            add_prayer(prayer, user_id)
+        else:
+            add_qaza(prayer, user_id)
+
+    # Clean up just this reminder, leave any other pending ones untouched
+    if user_id in last_warned_prayer:
+        last_warned_prayer[user_id].pop(message_id, None)
+        if not last_warned_prayer[user_id]:
+            del last_warned_prayer[user_id]
+
+    # Delete the warning text and its sticker together
+    try:
+        await query.message.delete()
+    except Exception as e:
+        logging.error(f"Failed to delete warning message: {e}")
+
+    if sticker_message_id:
+        try:
+            await query.bot.delete_message(chat_id=user_id, message_id=sticker_message_id)
+        except Exception as e:
+            logging.error(f"Failed to delete warning sticker {sticker_message_id}: {e}")
+
+    sent_message, _ = await send_reaction(query.bot, user_id, 'yes' if prayed else 'no')
+
     asyncio.create_task(
         delete_message_after(query.bot, user_id, sent_message.message_id, 10)
     )
+
+
+def parse_prayed_data(data: str):
+    # "py:isha:123" -> ("isha", 123)
+    _, prayer, sid = data.split(":", 2)
+    return prayer, (int(sid) or None)
+
+
+@dp.callback_query(F.data.startswith("py:"))
+async def handle_prayed_yes(query: CallbackQuery):
+    prayer, sid = parse_prayed_data(query.data)
+    await process_prayed_answer(query, True, prayer, sid)
+
+
+@dp.callback_query(F.data.startswith("pn:"))
+async def handle_prayed_no(query: CallbackQuery):
+    prayer, sid = parse_prayed_data(query.data)
+    await process_prayed_answer(query, False, prayer, sid)
+
+
+# Buttons already sitting in chats from before this change
+@dp.callback_query(F.data == "prayed_yes")
+async def handle_prayed_yes_legacy(query: CallbackQuery):
+    await process_prayed_answer(query, True)
+
+
+@dp.callback_query(F.data == "prayed_no")
+async def handle_prayed_no_legacy(query: CallbackQuery):
+    await process_prayed_answer(query, False)
 
 # ======================
 # MAIN
